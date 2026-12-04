@@ -1,10 +1,26 @@
 import pygame
 import os
+from importlib import resources
 
 pygame.font.init()
-DEFAULT_FONT = pygame.font.SysFont('lucidaconsole', 16)
 
-class App():
+__all__ = ['App', 
+           'HitBox', 
+           'Border', 
+           'Item',
+                'RectangleItem', 
+                    'Graphic', 
+                    'TextBox', 
+                    'Rectangle', 
+                        'RoundRectangle', 
+                    'Circle', 
+                    'Ellipse', 
+                'PolyPointItem',
+                    'Line', 
+                    'Button']
+
+
+class App:
     def __init__(self, 
                  icon : pygame.Surface = None, 
                  name : str = 'Canvas', 
@@ -60,11 +76,14 @@ class App():
         
         self.clock = pygame.time.Clock()
         self.dt = 0.0
-        self.tnaught = self.clock.get_time()
+        self.frame = 0 #uncapped bt should reasonably stay within 64 bits for any legitimate purpose
         self.keys = []
 
         self.paused = False
         self.running = True
+        self.pressedButtons = []
+
+        self.fire("start", self)
         
         while self.running:
             self.step()
@@ -74,14 +93,20 @@ class App():
     def redrawAll(self) -> None:
         "Draws all objects in app.group to the screen in the order they were added to app.group"
         pygame.draw.rect(self.screen, self.background, self.rect) # draw Background
+        self.fire("redrawAll")
         for obj in self.group:
-            obj.draw()
+            obj.draw(self.screen)
 
     def step(self) -> None:
         "Updates the state of the app by 1 frame. To change, use @app.on('step')"
-        
+
         self.mouseX, self.mouseY = pygame.mouse.get_pos()
-        self.dt = (self.clock.get_time() - self.tnaught) / 1000
+        self.dt = self.clock.get_time() / 1000
+
+        self.fire('tick', self)
+
+        self.group.update()
+
         if not self.paused:
             for event in pygame.event.get():
                 if event.type == pygame.QUIT:
@@ -90,26 +115,32 @@ class App():
                     if event.button == 1:
                         self.mouseIsDown = True
                         self.fire('mouseDown', self, self.mouseX, self.mouseY)
+                        try:
+                            for button in self.groups['buttons'].sprites():
+                                if button.hitBox.hitPoint((self.mouseX, self.mouseY)):
+                                    self.pressedButtons.append(button)
+                        except KeyError:
+                            pass        
                 if event.type == pygame.MOUSEBUTTONUP:
                     if event.button == 1:
                         self.mouseIsDown = False
                         self.fire('mouseUp', self, self.mouseX, self.mouseY)
-                        try:
-                            for button in self.groups['buttons'].sprites():
-                                if button.isPressed:
-                                    button.fireClick(button)
-                        except KeyError:
-                            pass
+                        if self.pressedButtons != []:
+                            self.fire('buttonsReleased', self, self.pressedButtons)
+                            self.pressedButtons = []
                 if event.type == pygame.KEYDOWN:
-                    self.keys.append(event.key)
-                    self.fire('keyDown', self, event.key)
+                    keyName = pygame.key.name(event.key)
+                    self.keys.append(keyName)
+                    self.fire('keyDown', self, keyName)
                 if event.type == pygame.KEYUP:
-                    self.keys.remove(event.key)
-                    self.fire('keyUp', self, event.key)
+                    keyName = pygame.key.name(event.key)
+                    try:
+                        self.keys.remove(keyName)
+                    except ValueError:
+                        pass
+                    self.fire('keyUp', self, keyName)
 
             self.fire('keyHold', self, self.keys)
-            
-            self.fire('step', self)
 
             self.group.update()
 
@@ -118,6 +149,7 @@ class App():
             pygame.display.flip()
 
         self.clock.tick(self.fps)
+        self.frame += 1
 
     def addGroup(self, name : str, objects : list) -> None:
         "Adds a new group to app.groups, assigned as 'name' : [objects]"
@@ -126,13 +158,42 @@ class App():
             if obj not in self.group:
                 self.group.add(obj)
         self.groups[name].add(objects)
+
+    def addButton(self, obj : pygame.sprite.Sprite, buttonName : str,
+                  hoverColor : pygame.typing.ColorLike | None, 
+                  pressedColor : pygame.typing.ColorLike | None) -> pygame.sprite.Sprite:
+
+        newButton = _buttonOf(obj, buttonName, hoverColor, pressedColor)
+        self.groups['buttons'].add(newButton)
+        return newButton
     
     def on(self, event : str):
         """Decorator: register a function to fire when `event` occurs."""
-        def decorator(func):
+        def assignedCallable(func):
             self.eventHandlers.setdefault(event, []).append(func) # Gives function a callable key
             return func  # return unchanged so it's still normally callable
-        return decorator
+        return assignedCallable
+
+    def ticker(self, ticksPerSecond : int = None):
+        """
+        Decorator: register a special type of function to be called a give number of times a second
+        :param ticksPerSecond: number of times per second the function should be called by app, defaults to fps
+        """
+        if ticksPerSecond == None:
+            ticksPerSecond = self.fps
+        elif (ticksPerSecond > self.fps):
+            raise ValueError("ticksPerSecond must be less than app.fps")
+        elif ticksPerSecond <= 0:
+            raise ValueError("ticksPerSecond must be positive")
+        
+        def assignedCallable(func):
+            def wrapper(app : App):
+                if (self.frame % (self.fps // ticksPerSecond) == 0):
+                    func(app)
+            self.eventHandlers.setdefault("tick", []).append(wrapper)
+            return func
+        return assignedCallable
+
     
     def fire(self, event : str, *args, **kwargs) -> None:
         """Call this internally when the event happens."""
@@ -143,10 +204,10 @@ class App():
         self.running = False
 
     def pause(self):
-        self.fps = 0
+        self.paused = True
 
     def unpause(self):
-        self.fps = self.basefps
+        self.paused = False
 
 class HitBox:
 
@@ -173,9 +234,14 @@ class HitBox:
             output = output + '\n'
         return output
 
-
 class Border:
     def __init__(self, width : int, color : pygame.typing.ColorLike):
+        """
+        A simple class for storing an object consisting of a color 
+        and width for the border of some Items.
+        :param width: An integer value with values < 1 creating no border
+        :param color: A pygame ColorLike which will be the color of the border drawn
+        """
         self.color = color
         if width == 0:
             self.width = -1
@@ -208,43 +274,67 @@ class Item(pygame.sprite.Sprite):
 
         self.rotation = 0
 
-        self.surface = self.handleRotation()
-        self.surfaceRect = self.surface.get_rect()
-        self.hitBox = HitBox(self.app, self.surface, (self.x, self.y))
+        self.surface = None
+        self.surfaceRect = None
+        self.hitBox = None
 
         app.group.add(self)
+        
+    def getSurface(self) -> pygame.Surface:
+        """
+        Method that creates and returns a surface based on the current state of the Item.
+        """
+        screenSurface = pygame.Surface((self.rect.width, self.rect.height), flags = pygame.SRCALPHA)
+        self.render(screenSurface, (0, 0))
+        return screenSurface
+
+    def update(self):
+        """
+        A method that updates the attributes of the Item.
+        This called by app.onStep()
+        :param *args: allows for passing in of arguments used by subclasses.
+        :param **kwargs: if attributes of this Item passed as keywords, will update the Item attribute to the argument value.
+        """
+
+    def render(self, surface : pygame.Surface, destination : pygame.typing.Point):
+        """
+        Method which should render the Item to the given surface, at the given coordinates.
+        :param surface: the surface onto which the shape is being rendered
+        :param destination: the left-top coordinate where the shape will be positioned on the sub surface
+        """
+    
+    def draw(self, surface : pygame.Surface):
+        """
+        Draws the Item Surface to the the given surface at the Item's position.
+        :param surface: The surface onto which the Item Surface will be drawn.
+        """
+
+class RectangleItem(Item):
+
+    def __init__(self, app : App, x : int, y : int, width : int, height : int, 
+                 fill : pygame.typing.ColorLike):
+        
+        super().__init__(app, x, y, width, height, fill)
 
     def changeRotation(self, degrees : int):
         rotation = (self.rotation + degrees) % 360
         self.rotation = rotation
         
-    def handleRotation(self) -> pygame.Surface:
-        screenSurface = pygame.Surface((self.rect.width, self.rect.height), flags = pygame.SRCALPHA)
-        self.render(screenSurface, (0, 0))
+    def getSurface(self) -> pygame.Surface:
+        screenSurface = super().getSurface()
         screenSurface = pygame.transform.rotate(screenSurface, self.rotation)
         return screenSurface
 
-    def update(self, *args, **kwargs):
-        self.surface = self.handleRotation()
+    def update(self):
+        self.rect = pygame.Rect(self.x, self.y, self.width, self.height)
+        self.surface = self.getSurface()
         screenSurfaceRect = self.surface.get_rect()
         correctedLeft = self.rect.centerx - (0.5*(screenSurfaceRect.width))
         correctedTop = self.rect.centery - (0.5*(screenSurfaceRect.height))
         self.surfaceRect = pygame.Rect(correctedLeft, correctedTop, screenSurfaceRect.width, screenSurfaceRect.height)
         self.hitBox = HitBox(self.app, self.surface, (self.surfaceRect.left, self.surfaceRect.top))
 
-    def render(self, surface : pygame.Surface, destination : pygame.typing.Point):
-        """
-        Method which should render the Item to the given surface, at the given coordinates
-        """
-    
-    def draw(self):
-        """
-        Abstract method that all children classes should have,
-        should draw item to surface
-        """
-        pass
-
-class Graphic(Item):
+class Graphic(RectangleItem):
 
     def __init__(self, app : App, x : int, y : int, width : int, height : int,
                  sprite : pygame.Surface):
@@ -258,64 +348,18 @@ class Graphic(Item):
         else:
             self.sprite = sprite
 
-    def update(self, *args, **kwargs):
+    def update(self):
         super().update()
 
     def render(self, surface : pygame.Surface, destination : pygame.typing.Point) -> None:
-            top, left = destination
-            alignedRect = pygame.Rect(top, left, self.width, self.height)
+            left, top = destination
+            alignedRect = pygame.Rect(left, top, self.width, self.height)
             surface.blit(self.sprite, alignedRect)
 
-    def draw(self):
-        self.app.screen.blit(self.surface, (self.surfaceRect.left, self.surfaceRect.top))
+    def draw(self, surface : pygame.Surface):
+        surface.blit(self.surface, (self.surfaceRect.left, self.surfaceRect.top))
 
-class Timer(Item):
-    def __init__(self, app: App, x : int, y : int, width : int, height : int,
-                 initialValue : float, font : pygame.Font, color : pygame.typing.ColorLike = (0, 0, 0)):
-        """
-        Creates a model object which represents a timer.
-        """
-        super().__init__(app, x, y, width, height, color)
-        self.time = initialValue
-        self.font = font
-        self.color = color
-        self.paused = True
-    
-    def update(self, *args, **kwargs) -> None:
-        if not self.paused:
-            self.time -= self.app.dt
-    
-    def getTime(self) -> float:
-        return self.time
-    
-    def pause(self) -> None:
-        self.paused = True
-    
-    def unpause(self) -> None:
-        self.paused = False
-    
-    def reset(self) -> None:
-        self.time = 30.0
-
-    def getPrettyTime(self) -> str:
-        time = self.time
-        time = round(time, 2)
-        centiseconds = (time * 100) % 100
-        seconds = time % 100
-        csecString = str(round(centiseconds))
-        if len(csecString) < 2:
-            csecString = csecString + "0"
-        outString = str(round(seconds)) + ":" + csecString
-        return outString
-    
-    def draw(self) -> None:
-        #pygame.draw.rect(surface, (0,0,0), self.rect)
-        text = self.font.render(self.getPrettyTime(), True, self.color)
-        textRect = text.get_rect(center = self.rect.center)
-        self.app.screen.blit(text, textRect)
-        
-
-class TextBox(Item):
+class TextBox(RectangleItem):
 
     def __init__(self, app: App, x : int, y : int, width : int, height : int,
                  text : str, border : Border | None = None, typeFace : str = 'Deja Vu Sans', size : int = 12, 
@@ -343,12 +387,16 @@ class TextBox(Item):
         self.bold = bold
         self.italic = italic
         if self.typeFace == 'Deja Vu Sans':
-            self.fontPath = os.path.join("fonts", "DejaVuSans.ttf")
+            reference = resources.files("pygraphq") / "fonts" / "DejaVuSans.ttf"
+            with resources.as_file(reference) as fontPath:
+                self.fontPath = fontPath
         else:
             self.fontPath = pygame.font.match_font(self.typeFace, self.bold, self.italic)
         ###### Non-Lethal Error ######
         if self.fontPath == None:
-            self.fontPath = os.path.join("fonts", "DejaVuSans.ttf")
+            reference = resources.files("pygraphq") / "fonts" / "DejaVuSans.ttf"
+            with resources.as_file(reference) as fontPath:
+                self.fontPath = fontPath
         self.font = pygame.font.Font(self.fontPath, size = size)
         self.visible = True
         self.align = "left-top"
@@ -359,14 +407,6 @@ class TextBox(Item):
         self.validAligns = ['left-top', 'center-top', 'right-top',
                             'left-middle', 'center-middle', 'right-middle',
                             'left-bottom', 'center-bottom', 'right-bottom']
-        
-        self.horizontalAlignDict = {'left' : 'renderingRect.left + self.padding',
-                                    'center' : 'renderingRect.centerx - (0.5 * lineSurface.get_width())',
-                                    'right' : 'renderingRect.right - lineSurface.get_width()'}
-        
-        self.verticalAlignDict = {'top' : 'renderingRect.top',
-                                  'middle' : 'renderingRect.centery - (0.5 * totalHeight)',
-                                  'bottom' : 'renderingRect.bottom - totalHeight'}
         
         if 1 <= spacing <= 3:
             self.spacing = spacing
@@ -384,6 +424,26 @@ class TextBox(Item):
             self.align = 'left-top'
 
         super().__init__(app, x, y, width, height, self.color)
+
+    def _resolveVerticalAlign(self, align : str, renderingRect : pygame.typing.RectLike, totaHeight : int):
+        if align == 'top':
+            return renderingRect.top
+        elif align == 'middle':
+            return renderingRect.centery - (0.5 * totaHeight)
+        elif align == 'bottom':
+            return renderingRect.bottom - totaHeight
+        else:
+            return renderingRect.top
+
+    def _resolveHorizontalAlign(self, align : str, renderingRect : pygame.typing.RectLike, padding : int, lineWidth : int):
+        if align == 'left':
+            return renderingRect.left + padding
+        elif align == 'center':
+            return renderingRect.centerx - (0.5 * lineWidth)
+        elif align == 'right':
+            return renderingRect.right - lineWidth
+        else:
+            return renderingRect.left + padding
     
     def getValidAligns(self) -> list:
         "Returns a list of valid alignments for the TextBox object"
@@ -422,26 +482,25 @@ class TextBox(Item):
         # Draw wrapped lines
         textAlignments = self.align.split('-')
         totalHeight = ((len(lines)) * lineSpacing)
-        lineY = eval(self.verticalAlignDict[textAlignments[1]])
+        lineY = self._resolveVerticalAlign(textAlignments[1], renderingRect, totalHeight)
         for line in lines:
             lineSurface = self.font.render(line, True, self.color)
-            lineX = eval(self.horizontalAlignDict[textAlignments[0]])
+            lineX = self._resolveHorizontalAlign(textAlignments[0], renderingRect, self.padding, lineSurface.get_width())
             surface.blit(lineSurface, (lineX, lineY))
             lineY += lineSpacing
         if self.border != None:
             pygame.draw.rect(surface, self.border.color, self.rect, width = self.border.width)
 
-    def draw(self) -> None:
-        screenSurface = self.handleRotation()
+    def draw(self, surface : pygame.Surface) -> None:
+        screenSurface = self.getSurface()
         screenSurfaceRect = screenSurface.get_rect()
         correctedLeft = self.rect.centerx - (0.5*(screenSurfaceRect.width))
         correctedTop = self.rect.centery - (0.5*(screenSurfaceRect.height))
-        self.app.screen.blit(screenSurface, (correctedLeft, correctedTop))
-            
-    
+        surface.blit(screenSurface, (correctedLeft, correctedTop))
+     
     def update(self):
         "No update on step"
-        pass
+        super().update()
 
     def setText(self, newText : str):
         "Method for resetting the string after initialization"
@@ -457,14 +516,14 @@ class TextBox(Item):
             print('Defaulted to left-top')
             self.align = 'left-top'
 
-
-class Rectangle(Item):
+class Rectangle(RectangleItem):
 
     def __init__(self,
                  app : App, x : int, y : int, width : int, height : int,
                  fill : pygame.typing.ColorLike = (0, 0, 0), border : Border | None = None) -> None:
         """
         Class for drawing rectangles with straight edges.
+        
         :param fill: The color in which the rectangle is drawn. Defaults to black.
         """
         self.border = border
@@ -475,21 +534,21 @@ class Rectangle(Item):
         super().update()
         
     def render(self, surface : pygame.Surface, destination : pygame.typing.Point) -> None:
-        top, left = destination
-        alignedRect = pygame.Rect(top, left, self.width, self.height)
+        left, top = destination
+        alignedRect = pygame.Rect(left, top, self.width, self.height)
         pygame.draw.rect(surface, self.fill, alignedRect)
         if self.border != None:
             pygame.draw.rect(surface, self.border.color, alignedRect, width = self.border.width)
 
-    def draw(self) -> None:
+    def draw(self, surface : pygame.Surface) -> None:
         "Renders the rectangle to its assigned app screen"
-        self.app.screen.blit(self.surface, (self.surfaceRect.left, self.surfaceRect.top))
+        surface.blit(self.surface, (self.surfaceRect.left, self.surfaceRect.top))
     
     def reColor(self, fill : pygame.typing.ColorLike = (0, 0, 0)) -> None:
         "Set rectangle to a different color"
         self.fill = fill
 
-class Circle(Item):
+class Circle(RectangleItem):
 
     def __init__(self,
                  app : App, centerX : int, centerY : int, radius : int,
@@ -507,9 +566,8 @@ class Circle(Item):
         height = width
         self.radius = radius
         self.border = border
-        super().__init__(app, top, left, width, height, fill)
+        super().__init__(app, left, top, width, height, fill)
         
-    
     def update(self):
         "No update on step"
         super().update()
@@ -523,16 +581,15 @@ class Circle(Item):
             pygame.draw.circle(surface, self.border.color, (centerX, centerY), 
                                self.radius, width = self.border.width)
     
-    def draw(self):
+    def draw(self, surface : pygame.Surface):
         "Renders the circle to its assigned app screen"
-        self.app.screen.blit(self.surface, (self.surfaceRect.left, self.surfaceRect.top))
+        surface.blit(self.surface, (self.surfaceRect.left, self.surfaceRect.top))
     
     def reColor(self, fill : pygame.typing.ColorLike = (0, 0, 0)):
         "Set Circle to a different color"
         self.fill = fill
 
-
-class Ellipse(Item):
+class Ellipse(RectangleItem):
 
     def __init__(self,
                  app : App, x : int, y : int, width : int, height : int,
@@ -545,26 +602,81 @@ class Ellipse(Item):
         self.border = border
         super().__init__(app, x, y, width, height, fill)
     
-    def update(self, *args, **kwargs):
+    def update(self):
 
         super().update()
 
     def render(self, surface, destination):
-        top, left = destination
-        alignedRect = pygame.Rect(top, left, self.width, self.height)
+        left, top = destination
+        alignedRect = pygame.Rect(left, top, self.width, self.height)
         pygame.draw.ellipse(surface, self.fill, alignedRect)
         if self.border != None:
             pygame.draw.ellipse(surface, self.border.color, alignedRect, width = self.border.width)
         
-    def draw(self):
+    def draw(self, surface : pygame.Surface):
         "Renders the ellipse to its assigned app screen"
-        self.app.screen.blit(self.surface, (self.surfaceRect.left, self.surfaceRect.top))
+        surface.blit(self.surface, (self.surfaceRect.left, self.surfaceRect.top))
     
     def reColor(self, fill : pygame.typing.ColorLike = (0, 0, 0)):
         "Set this ellipse to a different color"
         self.fill = fill
 
-class Line(Item):
+class PolyPointItem(Item):
+
+    def __init__(self, 
+                 app : App, 
+                 points : list[pygame.typing.Point], 
+                 lineWidth : int, 
+                 color : pygame.typing.ColorLike):
+        """
+        Parent class for any graphic object which is defined by a series of independent points
+        """
+        # Error Handling
+        if len(points) == 0:
+            raise ValueError("Number of points may not be 0")
+
+        # Setup
+        self.xList = []
+        self.yList = []
+
+        for point in points:
+            x, y = point
+            self.xList.append(x)
+            self.yList.append(y)
+
+        self.xList.sort()
+        self.yList.sort()
+        # Assumption, the leftmost coordinate will be at the first index of 
+        # the sorted list while the rightmost will be at the last index. Same
+        # in the y direction 
+        super().__init__(app, self.xList[0], self.yList[0],
+                          self.xList[len(self.xList) - 1] - self.xList[0], 
+                          self.yList[len(self.yList) - 1] - self.yList[0], 
+                          color)
+        self.points = points
+
+    def getSurface(self):
+        return super().getSurface()
+        
+
+    def update(self):
+        self.xList.sort()
+        self.yList.sort()
+
+        # Temp variables
+        left = self.xList[0]
+        top = self.yList[0]
+        right = self.xList[len(self.xList) - 1]
+        bottom = self.yList[len(self.yList) - 1]
+
+        self.rect = pygame.Rect(left, top, right - left, bottom - top)
+
+        self.surface = self.getSurface()
+        self.surfaceRect = pygame.Rect(left, top, right - left, bottom - top)
+        self.hitBox = HitBox(self.app, self.surface, (self.rect.left, self.rect.top))
+
+
+class Line(PolyPointItem):
 
     def __init__(self,
                  app : App, x1 : int, y1 : int, x2 : int, y2 : int,
@@ -581,8 +693,6 @@ class Line(Item):
         """
 
         self.lineWidth = lineWidth
-        rectWidth = abs(x1 - x2) + lineWidth
-        rectHeight = abs(y1 - y2) + lineWidth
 
         self.x1 = x1
         self.y1 = y1
@@ -592,22 +702,29 @@ class Line(Item):
         self.startPoint = (x1, y1) # local information
         self.endPoint = (x2, y2) # local information
         
-        boundingRect = pygame.Rect((x1, y1), (rectWidth, rectHeight))
-        super().__init__(app, boundingRect.left, boundingRect.top, boundingRect.width, boundingRect.height, color)
+        super().__init__(app, [(x1, y1), (x2, y2)], lineWidth, color)
 
     def update(self):
         
         super().update()
 
     def render(self, surface, destination):
-        destX, destY = destination
-        endPointX = destX + abs(self.x1 - self.x2)
-        endPointY = destY + abs(self.y1 - self.y2)
-        pygame.draw.line(surface, self.fill, (destX, destY), (endPointX, endPointY), width = self.lineWidth)
+
+        #Establish relative positions
+        desX, desY = destination
+        relX1 = abs(self.x1 - (self.rect.left + desX))
+        relY1 = abs(self.y1 - (self.rect.top + desY))
+        relX2 = abs(self.x2 - (self.rect.left + desX))
+        relY2 = abs(self.y2 - (self.rect.top + desY))
+
+        pygame.draw.line(surface, self.fill, 
+                         (relX1, relY1), 
+                         (relX2, relY2), 
+                         width = self.lineWidth)
     
-    def draw(self):
+    def draw(self, surface : pygame.Surface):
         "Renders the line on its assigned app screen"
-        self.app.screen.blit(self.surface, (self.surfaceRect.left, self.surfaceRect.top))
+        surface.blit(self.surface, (self.surfaceRect.left, self.surfaceRect.top))
     
     def reColor(self, fill : pygame.typing.ColorLike = (0, 0, 0)):
         "Sets the color of line"
@@ -618,7 +735,8 @@ class RoundRectangle(Rectangle):
     def __init__(self,
                  app : App, x : int, y : int, width : int, height : int,
                  fill : pygame.typing.ColorLike = (0, 0, 0), roundness : int = 0,
-                 r1 : int = 0, r2 : int = 0, r3 : int = 0, r4 : int = 0):
+                 r1 : int = 0, r2 : int = 0, r3 : int = 0, r4 : int = 0,
+                 border : Border | None = None):
         
         """
         A class for drawing rects with rounded corners
@@ -638,14 +756,12 @@ class RoundRectangle(Rectangle):
         self.r3 = r3
         self.r4 = r4
         
-        super().__init__(app, x, y, width, height, fill)
-
-
+        super().__init__(app, x, y, width, height, fill, border)
 
         
     def render(self, surface : pygame.Surface, destination : pygame.typing.Point) -> None:
-        top, left = destination
-        alignedRect = pygame.Rect(top, left, self.width, self.height)
+        left, top = destination
+        alignedRect = pygame.Rect(left, top, self.width, self.height)
         pygame.draw.rect(surface, self.fill, alignedRect,
                          border_radius = self.roundness, border_top_left_radius = self.r1,
                          border_top_right_radius = self.r2, border_bottom_left_radius = self.r3,
@@ -658,9 +774,10 @@ class RoundRectangle(Rectangle):
         
 class Button:
 
-    def _init_button(self, hoverColor : pygame.typing.ColorLike, pressedColor : pygame.typing.ColorLike):
+    def _init_button(self, name: str, hoverColor : pygame.typing.ColorLike, pressedColor : pygame.typing.ColorLike):
         self.hoverColor = hoverColor
         self.pressedColor = pressedColor
+        self.buttonName = name
         self.releasedColor = getattr(self, 'fill')
         self.isPressed = False
         self.app.groups['buttons'].add(self)
@@ -680,21 +797,10 @@ class Button:
             self.fill = self.releasedColor
             self.isPressed = False
 
-    def onClicked(self):
-        """Decorator: register a function to fire when `event` occurs."""
-        def decorator(func):
-            self.whenClickedFunc.append(func) # Gives function a callable key
-            return func  # return unchanged so it's still normally callable
-        return decorator
-    
-    def fireClick(self, *args, **kwargs):
-        """Call this internally when the event happens."""
-        for handler in self.whenClickedFunc:
-            handler(*args, **kwargs) # Calls any function that has the given 'event' key
     
 
 
-def buttonOf(graphicsObject, hoverColor, pressedColor):
+def _buttonOf(graphicsObject, name, hoverColor, pressedColor):
 
     "Dynamically creates a button out of any Item class object"
 
@@ -702,5 +808,5 @@ def buttonOf(graphicsObject, hoverColor, pressedColor):
     if Button not in cls.__mro__:
         cls = type('Button' + cls.__name__, (Button, cls), {})
         graphicsObject.__class__ = cls
-    graphicsObject._init_button(hoverColor, pressedColor)
+    graphicsObject._init_button(name, hoverColor, pressedColor)
     return graphicsObject
